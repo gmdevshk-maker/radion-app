@@ -22,6 +22,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.app.radion.MainActivity
 import com.app.radion.data.BROWSER_USER_AGENT
+import com.app.radion.data.ChannelRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,7 +74,9 @@ class RadioPlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        mediaSession = MediaSession.Builder(this, player)
+        val streamSaver = StreamSaver(player, ChannelRepository(this), serviceScope)
+
+        mediaSession = MediaSession.Builder(this, streamSaver.sessionPlayer)
             .setSessionActivity(sessionIntent)
             .setCallback(object : MediaSession.Callback {
                 override fun onConnect(

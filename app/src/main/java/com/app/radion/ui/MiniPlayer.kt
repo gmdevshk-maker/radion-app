@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,7 +44,10 @@ fun MiniPlayer(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(RadionColors.Surface2, RadionColors.Surface))),
+            .background(Brush.verticalGradient(listOf(RadionColors.Surface2, RadionColors.Surface)))
+            // 배경만으로는 터치가 막히지 않아, 이름을 누르면 뒤에 가려진 목록의 채널이 선택된다.
+            // 아무 동작 없는 pointerInput이라도 있으면 바가 터치를 받아 목록으로 새지 않는다
+            .pointerInput(Unit) {},
     ) {
         // 상단 구분선
         Box(

@@ -8,7 +8,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
@@ -25,9 +24,10 @@ import com.app.radion.data.ScheduleItem
 import com.app.radion.data.ScheduleRepository
 import com.app.radion.data.UpdateInfo
 import com.app.radion.data.UpdateRepository
-import com.app.radion.data.freqText
 import com.app.radion.data.hasSchedule
 import com.app.radion.playback.RadioPlaybackService
+import com.app.radion.playback.isVideoStream
+import com.app.radion.playback.streamItem
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -124,6 +124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var retryCount = 0
     private var sleepResetJob: Job? = null
+    private var videoRetryJob: Job? = null
 
     /** 방송 정보가 어느 채널 것인지 — 채널이 실제로 바뀔 때만 화면을 비우려고 들고 있다 */
     private var nowPlayingChannelId: String? = null
@@ -182,20 +183,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 }
 
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    // 앱으로 돌아오는 순간과 절약 전환이 엇갈려도 소리 전용으로 남지 않게 한다
+                    restoreVideo()
+                }
+
                 override fun onPlayerError(error: PlaybackException) {
                     handlePlayerError()
                 }
             })
+            resumeForeground()
         }, MoreExecutors.directExecutor())
     }
 
     fun selectChannel(channel: Channel) {
+        // 지금 듣고 있는 채널을 다시 누른 것뿐이면 아무것도 하지 않는다.
+        // 그냥 두면 스트림 URL을 방송사에 다시 발급받고 재생이 끊겼다 이어진다.
+        // 단, 영상이 없어 소리로 전환된 상태라면 영상이 돌아왔는지 확인한다
+        if (isListening(channel)) {
+            if (_videoUnavailable.value || isSavingData(channel)) retryVideo(channel)
+            return
+        }
+
         _currentChannel.value = channel
         _videoUnavailable.value = false
         if (channel.type == ChannelType.AUDIO) _isFullscreen.value = false
         viewModelScope.launch { prefsRepo.setLastChannel(channel.id) }
         retryCount = 0
         startPlayback(channel)
+    }
+
+    /**
+     * 이 채널을 이미 듣고 있는지 (버퍼링 중 포함 — 눌러 놓고 기다리는 동안 또 눌러도 다시 받지 않게).
+     *
+     * 일시정지 상태는 제외한다. 발급받은 스트림 URL에는 만료 토큰이 붙어 있어
+     * 한참 세워 뒀다 다시 누르면 새로 받아야 한다.
+     */
+    private fun isListening(channel: Channel): Boolean {
+        val controller = _controller.value ?: return false
+        return _currentChannel.value?.id == channel.id &&
+            controller.currentMediaItem?.mediaId == channel.id &&
+            controller.playbackState != Player.STATE_IDLE &&
+            controller.playWhenReady
+    }
+
+    /**
+     * 소리로 전환된 영상 채널의 영상을 다시 시도한다.
+     *
+     * MBC는 보이는 라디오가 없는 시간이 대부분이라, 영상 주소를 먼저 받아 보고
+     * 발급됐을 때만 재생을 바꾼다. 없으면 듣던 소리를 끊지 않고 그대로 둔다.
+     */
+    private fun retryVideo(channel: Channel) {
+        if (videoRetryJob?.isActive == true) return
+        videoRetryJob = viewModelScope.launch {
+            val url = try {
+                channelRepo.resolveStreamUrl(channel)
+            } catch (_: Exception) {
+                if (isListening(channel)) {
+                    _videoUnavailable.value = true
+                    showToast(VIDEO_UNAVAILABLE_MESSAGE)
+                }
+                return@launch
+            }
+            // 주소를 받는 사이에 채널을 바꿨거나 멈췄으면 건드리지 않는다
+            if (!isListening(channel)) return@launch
+            val controller = _controller.value ?: return@launch
+            _videoUnavailable.value = false
+            playUrl(controller, channel, url, isVideo = true)
+        }
+    }
+
+    /**
+     * 영상이 나오는 채널인데 서비스가 데이터를 아끼려고 소리 전용으로 바꿔 둔 상태인지.
+     * 방송사가 영상을 안 내보내는 경우([_videoUnavailable])와는 다르다.
+     */
+    private fun isSavingData(channel: Channel): Boolean {
+        val item = _controller.value?.currentMediaItem ?: return false
+        return channel.type == ChannelType.VIDEO &&
+            !_videoUnavailable.value &&
+            item.mediaId == channel.id &&
+            !item.isVideoStream
+    }
+
+    /** 앱이 보이는데 절약 상태로 재생 중이면 영상으로 되돌린다. */
+    private fun restoreVideo() {
+        val channel = _currentChannel.value ?: return
+        if (inForeground.value && isSavingData(channel) && isListening(channel)) retryVideo(channel)
+    }
+
+    /**
+     * 앱이 다시 보일 때 영상을 켠다. 화면을 밀어냈다 다시 열면 재생은 이어지는데 ViewModel은
+     * 새로 만들어지므로, 서비스 연결과 채널 복원이 끝나기를 기다렸다가 맞춘다.
+     */
+    private fun resumeForeground() {
+        viewModelScope.launch {
+            _controller.filterNotNull().first()
+            _currentChannel.filterNotNull().first()
+            if (!inForeground.value) return@launch
+            applyVideoTrackPolicy()
+            restoreVideo()
+        }
     }
 
     fun togglePlay() {
@@ -205,7 +292,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 서비스 연결 전이면 startPlayback이 연결을 기다렸다가 재생한다
             controller == null -> selectChannel(channel)
             controller.isPlaying -> controller.pause()
+            // 절약 상태로 멈춰 있었으면 아래 else로 보내 영상부터 다시 받는다
             controller.currentMediaItem?.mediaId == channel.id &&
+                !isSavingData(channel) &&
                 controller.playbackState != Player.STATE_IDLE -> {
                 // 라이브 스트림: 일시정지 지점이 아니라 라이브 에지로 복귀
                 controller.seekToDefaultPosition()
@@ -252,8 +341,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Activity onStart/onStop에서 호출 — 백그라운드에서는 영상 트랙을 끊어 소리만 유지 */
     fun setForeground(foreground: Boolean) {
         inForeground.value = foreground
-        if (!foreground) _isFullscreen.value = false
-        applyVideoTrackPolicy()
+        if (foreground) {
+            resumeForeground()
+        } else {
+            _isFullscreen.value = false
+            applyVideoTrackPolicy()
+        }
     }
 
     /**
@@ -326,7 +419,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 보이는 라디오 미편성이면 URL 발급 단계에서 실패한다(MBC) → 오디오로 전환
                 if (!audioFallback && canFallBackToAudio(channel)) {
                     _videoUnavailable.value = true
-                    showToast("보이는 라디오 송출이 없어 소리만 재생합니다")
+                    showToast(VIDEO_UNAVAILABLE_MESSAGE)
                     startPlayback(channel, audioFallback = true)
                     return@launch
                 }
@@ -336,22 +429,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (_currentChannel.value?.id != channel.id) return@launch
 
-            val mediaItem = MediaItem.Builder()
-                .setMediaId(channel.id)
-                .setUri(url)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(channel.name)
-                        .setArtist("${channel.freqText} MHz")
-                        .build(),
-                )
-                .build()
-
-            applyVideoTrackPolicy()
-            controller.setMediaItem(mediaItem)
-            controller.prepare()
-            controller.play()
+            playUrl(controller, channel, url, isVideo = channel.type == ChannelType.VIDEO && !audioFallback)
         }
+    }
+
+    private fun playUrl(controller: MediaController, channel: Channel, url: String, isVideo: Boolean) {
+        applyVideoTrackPolicy()
+        controller.setMediaItem(streamItem(channel, url, isVideo))
+        controller.prepare()
+        controller.play()
     }
 
     private fun applyVideoTrackPolicy() {
@@ -372,10 +458,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handlePlayerError() {
         val channel = _currentChannel.value ?: return
 
+        // 절약 상태에서 난 오류는 영상과 무관하다. 미송출로 오인하지 말고 소리 스트림을 다시 받는다
+        val savingData = isSavingData(channel)
+
         // 보이는 라디오 미송출(영상 스트림 오류) → 오디오 스트림으로 폴백
-        if (canFallBackToAudio(channel)) {
+        if (!savingData && canFallBackToAudio(channel)) {
             _videoUnavailable.value = true
-            showToast("보이는 라디오 송출이 없어 소리만 재생합니다")
+            showToast(VIDEO_UNAVAILABLE_MESSAGE)
             startPlayback(channel, audioFallback = true)
             return
         }
@@ -385,7 +474,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         retryCount++
-        val audioFallback = _videoUnavailable.value
+        val audioFallback = _videoUnavailable.value || savingData
         viewModelScope.launch {
             delay(RETRY_DELAY_MS * retryCount)
             if (_currentChannel.value?.id == channel.id) {
@@ -469,6 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val VIDEO_UNAVAILABLE_MESSAGE = "보이는 라디오 송출이 없어 소리만 재생합니다"
         private const val MAX_RETRY = 3
         private const val RETRY_DELAY_MS = 2_000L
         private const val CONTROLLER_WAIT_MS = 10_000L
