@@ -50,6 +50,17 @@ class StreamSaver(
             val item = releasedItem
             if (item != null && item == player.currentMediaItem) refreshAndPrepare(item) else super.prepare()
         }
+
+        /**
+         * 알림을 밀어 지우면 Media3가 이 정지 명령을 보낸다. 항목이 남아 있으면 정지하면서 알림을
+         * 다시 올리는데, 시스템이 지우는 것과 순서가 엇갈리면 지운 알림이 되살아난다.
+         * 항목까지 비우면 띄울 내용이 없어 사라진다. ([releaseAfterPause]는 알림을 남겨야 하므로
+         * 여기를 거치지 않고 원래 플레이어를 멈춘다)
+         */
+        override fun stop() {
+            clearMediaItems()
+            super.stop()
+        }
     }
 
     init {
